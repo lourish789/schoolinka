@@ -9,7 +9,9 @@ from contextlib import contextmanager
 from flask import Flask, request, jsonify
 import threading
 import requests
-from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
+import hmac
+from langchain_google_genai import ChatGoogleGenerativeAI
+from gemini_embeddings import GeminiEmbeddings
 from pinecone import Pinecone, ServerlessSpec
 import logging
 from typing import List, Dict, Optional, Tuple
@@ -38,11 +40,21 @@ app = Flask(__name__)
 
 # Configuration
 CONFIG = {
-    'PINECONE_API_KEY': os.getenv("PINECONE_API_KEY", "pcsk_zRyjS_2FyS6uk3NsKW9AHPzDvvQPzANF2S3B67MS6UZ7ax6tnJfmCbLiYXrEcBJFHzcHg"),
-    'GOOGLE_API_KEY': os.getenv("GOOGLE_API_KEY", "AIzaSyB3N9BHeIWs_8sdFK76PU-v9N6prcIq2Hw"),
-    'GREEN_API_ID': os.getenv("GREEN_API_ID_INSTANCE", "7105328354"),
-    'GREEN_API_TOKEN': os.getenv("GREEN_API_TOKEN", "2a33db828fe64c57a32debcca8f065cac2f901d270d04347a5"),
-    'SPREADSHEET_ID': "1H8HKj8sIdD8mPEsR8x32qIprEa_jr6UDfdUU50IjkHk",
+    # Secrets come only from the environment (see .env.example). The keys that
+    # used to be hard-coded here are public in git history: rotate them.
+    'PINECONE_API_KEY': os.getenv("PINECONE_API_KEY"),
+    'GOOGLE_API_KEY': os.getenv("GOOGLE_API_KEY"),
+    'GREEN_API_ID': os.getenv("GREEN_API_ID_INSTANCE"),
+    'GREEN_API_TOKEN': os.getenv("GREEN_API_TOKEN"),
+    'SPREADSHEET_ID': os.getenv("SPREADSHEET_ID", "1H8HKj8sIdD8mPEsR8x32qIprEa_jr6UDfdUU50IjkHk"),
+    # gemini-2.0-flash-exp was an experimental model and has been retired.
+    'GEMINI_MODEL': os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+    # Optional. If set, /webhook requires "Authorization: Bearer <token>"
+    # (Green API sends the instance's webhookUrlToken that way).
+    'WEBHOOK_TOKEN': os.getenv("WEBHOOK_TOKEN", ""),
+    # Required for /user, /test and /stats, which expose teachers' data.
+    # Unset = those endpoints are switched off.
+    'ADMIN_TOKEN': os.getenv("ADMIN_TOKEN", ""),
     'DB_PATH': "ai_coach.db",
     'MAX_HISTORY': 20,
     'INDEX_NAME': 'coach'
@@ -51,87 +63,49 @@ CONFIG = {
 # Validate keys
 if not all([CONFIG['PINECONE_API_KEY'], CONFIG['GOOGLE_API_KEY'], 
             CONFIG['GREEN_API_ID'], CONFIG['GREEN_API_TOKEN']]):
-    raise ValueError("Missing required API keys")
+    raise ValueError(
+        "Missing required environment variables: PINECONE_API_KEY, GOOGLE_API_KEY, "
+        "GREEN_API_ID_INSTANCE, GREEN_API_TOKEN"
+    )
 
 # Initialize Google Sheets
-try:
-    #gc = gspread.service_account(filename="credentials.json")
-    #sh = gc.open_by_key(CONFIG['SPREADSHEET_ID'])
+def _get_or_create_worksheet(sh, title, rows, cols, header):
+    try:
+        return sh.worksheet(title)
+    except gspread.exceptions.WorksheetNotFound:
+        ws = sh.add_worksheet(title=title, rows=rows, cols=cols)
+        ws.append_row(header)
+        return ws
 
-    
-# Get the JSON string from the environment variable
+
+try:
+    # Service-account JSON comes from the GOOGLE_CREDS_JSON env var, never a file
+    # in the repo.
     credential_json = os.getenv('GOOGLE_CREDS_JSON')
     if not credential_json:
-        raise ValueError("Google credentials not found in environment variables")
-
-# Parse the JSON and create credentials
-    credential_info = json.loads(credential_json)
-
-# Define the required scopes
-    scopes = [
-        'https://www.googleapis.com/auth/spreadsheets',
-        'https://www.googleapis.com/auth/drive'
-    ]
-    credentials = service_account.Credentials.from_service_account_info(credential_info, scopes=scopes)
-
-# Authorize with gspread
+        raise ValueError("GOOGLE_CREDS_JSON is not set")
+    credentials = service_account.Credentials.from_service_account_info(
+        json.loads(credential_json),
+        scopes=[
+            'https://www.googleapis.com/auth/spreadsheets',
+            'https://www.googleapis.com/auth/drive',
+        ],
+    )
     gc = gspread.authorize(credentials)
-    # Assuming you have already authorized and opened your spreadsheet
-    sh = gc.open("Your Spreadsheet Name")
-
-# Add a new worksheet
-    users_sheet = sh.add_worksheet(title="Users", rows="100", cols="10")
-    users_sheet.append_row(["Timestamp", "Chat ID", "Name", "Email", "Phone", "Location", "Class", "Status"])
-    conversations_sheet = sh.add_worksheet(title="Conversations", rows="10000", cols="6")
-    conversations_sheet.append_row(["Timestamp", "Chat ID", "User Name", "User Message", "Bot Response", "Intent"])
-    
-    
-
-# The rest of your code to open and update the sheet remains the same
-
-    #credential_json = os.getenv('credentials.json')
-    #if not credential_json:
-        #raise ValueError("No credentials found in environment variable")
-
-    # Parse the JSON string and create credentials
-    #credential_info = json.loads(credential_json)
-    #credentials = service_account.Credentials.from_service_account_info(
-      #  credential_info,
-      #  scopes=['https://www.googleapis.com/auth/spreadsheets']
-#)
-    # Authorize gspread
-    #gc = gspread.authorize(credentials)
-    
-    # Get or create worksheets
-    try:
-        users_sheet = sh.worksheet1#("Users")
-    except:
-        users_sheet = sh.add_worksheet(title="Users", rows="1000", cols="10")
-        users_sheet.append_row(["Timestamp", "Chat ID", "Name", "Email", "Phone", "Location", "Class", "Status"])
-    
-    try:
-        conversations_sheet = sh.worksheet2#("Conversations")
-    except:
-        conversations_sheet = sh.add_worksheet(title="Conversations", rows="10000", cols="6")
-        conversations_sheet.append_row(["Timestamp", "Chat ID", "User Name", "User Message", "Bot Response", "Intent"])
-    
+    sh = gc.open_by_key(CONFIG['SPREADSHEET_ID'])
+    users_sheet = _get_or_create_worksheet(
+        sh, "Users", "1000", "10",
+        ["Timestamp", "Chat ID", "Name", "Email", "Phone", "Location", "Class", "Status"],
+    )
+    conversations_sheet = _get_or_create_worksheet(
+        sh, "Conversations", "10000", "6",
+        ["Timestamp", "Chat ID", "User Name", "User Message", "Bot Response", "Intent"],
+    )
     logger.info("Google Sheets connected successfully")
 except Exception as e:
     logger.error(f"Google Sheets initialization error: {e}")
     users_sheet = None
     conversations_sheet = None
-
-#import os
-#import json
-#import gspread
-#from google.oauth2 import service_account
-
-# Get the JSON string from an environment variable
-
-
-
-
-# ... rest of your code to open the sheet and update data
 
 
 # Initialize AI services
@@ -149,13 +123,10 @@ try:
         pinecone_index = pc.Index(CONFIG['INDEX_NAME'])
         logger.info("Pinecone index connected successfully")
     
-    embed_model = GoogleGenerativeAIEmbeddings(
-        model="models/embedding-001", 
-        google_api_key=CONFIG['GOOGLE_API_KEY']
-    )
-    
+    embed_model = GeminiEmbeddings(google_api_key=CONFIG['GOOGLE_API_KEY'])
+
     llm = ChatGoogleGenerativeAI(
-        model="gemini-2.0-flash-exp",
+        model=CONFIG['GEMINI_MODEL'],
         google_api_key=CONFIG['GOOGLE_API_KEY'],
         temperature=0.4,
         max_tokens=500
@@ -619,9 +590,28 @@ def health():
     })
 
 
+def _token_matches(supplied: str, expected: str) -> bool:
+    if supplied.lower().startswith("bearer "):
+        supplied = supplied[7:]
+    return hmac.compare_digest(supplied.strip(), expected)
+
+
+def _require_admin():
+    """None if the caller sent the admin token, else an error response."""
+    if not CONFIG['ADMIN_TOKEN']:
+        return jsonify({"status": "error", "message": "Not found"}), 404
+    if not _token_matches(request.headers.get("Authorization", ""), CONFIG['ADMIN_TOKEN']):
+        return jsonify({"status": "error", "message": "Unauthorized"}), 401
+    return None
+
+
 @app.route('/webhook', methods=['POST'])
 def webhook():
     """Handle incoming WhatsApp messages - TEXT ONLY"""
+    if CONFIG['WEBHOOK_TOKEN'] and not _token_matches(
+        request.headers.get("Authorization", ""), CONFIG['WEBHOOK_TOKEN']
+    ):
+        return jsonify({"status": "unauthorized"}), 401
     try:
         data = request.get_json()
         
@@ -668,12 +658,15 @@ def webhook():
         
     except Exception as e:
         logger.error(f"Webhook error: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+        return jsonify({"status": "error"}), 500
 
 
 @app.route('/user/<chat_id>', methods=['GET'])
 def get_user_info(chat_id):
-    """Get user profile and recent messages"""
+    """Get user profile and recent messages (admin only: personal data)"""
+    denied = _require_admin()
+    if denied:
+        return denied
     try:
         user = db.get_user(chat_id)
         if not user:
@@ -692,7 +685,10 @@ def get_user_info(chat_id):
 
 @app.route('/test', methods=['POST'])
 def test():
-    """Test endpoint for development"""
+    """Test endpoint for development (admin only)"""
+    denied = _require_admin()
+    if denied:
+        return denied
     try:
         data = request.get_json()
         chat_id = data.get('chat_id', 'test_user')
@@ -714,7 +710,10 @@ def test():
 
 @app.route('/stats', methods=['GET'])
 def stats():
-    """Get system statistics"""
+    """Get system statistics (admin only)"""
+    denied = _require_admin()
+    if denied:
+        return denied
     try:
         with db.get_conn() as conn:
             cursor = conn.cursor()
