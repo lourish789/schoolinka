@@ -13,7 +13,6 @@ langchain
 langchain-community
 langchain-google-genai
 google-generativeai
-pinecone-client
 pinecone
 
 # Google Sheets
@@ -34,3 +33,4 @@ python-dateutil
 # Production server
 gunicorn
 waitress
+langchain-text-splitters

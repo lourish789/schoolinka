@@ -9,14 +9,14 @@ import re
 import concurrent.futures
 from pinecone import Pinecone, ServerlessSpec
 from langchain_community.document_loaders import PyPDFLoader
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from gemini_embeddings import GeminiEmbeddings
 from tqdm import tqdm
 
 # Configuration
 CONFIG = {
-    'GOOGLE_API_KEY': os.getenv("GOOGLE_API_KEY", "AIzaSyB3N9BHeIWs_8sdFK76PU-v9N6prcIq2Hw"),
-    'PINECONE_API_KEY': os.getenv("PINECONE_API_KEY", "pcsk_zRyjS_2FyS6uk3NsKW9AHPzDvvQPzANF2S3B67MS6UZ7ax6tnJfmCbLiYXrEcBJFHzcHg"),
+    'GOOGLE_API_KEY': os.getenv("GOOGLE_API_KEY"),
+    'PINECONE_API_KEY': os.getenv("PINECONE_API_KEY"),
     'INDEX_NAME': 'coach',
     'PDF_DIR': './data',
     'CHUNK_SIZE': 1500,
@@ -160,11 +160,8 @@ def main():
     
     # Initialize services
     print("\n[1/6] Initializing services...")
-    embed_model = GoogleGenerativeAIEmbeddings(
-        model="models/embedding-001", 
-        google_api_key=CONFIG['GOOGLE_API_KEY']
-    )
-    print("  Google Embeddings initialized")
+    embed_model = GeminiEmbeddings(google_api_key=CONFIG['GOOGLE_API_KEY'])
+    print(f"  Gemini embeddings initialized ({embed_model.model} @ {embed_model.dimension} dims)")
     
     pc = Pinecone(api_key=CONFIG['PINECONE_API_KEY'])
     print("  Pinecone client initialized")

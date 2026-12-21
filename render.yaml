@@ -6,7 +6,9 @@ services:
     plan: free
     branch: main
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn -w 4 -b 0.0.0.0:$PORT --timeout 120 ai_coach_bot:app
+    # main.py holds the Flask app (there is no ai_coach_bot.py). One worker with
+    # threads fits the free 512 MB instance and keeps one SQLite writer.
+    startCommand: gunicorn -w 1 --threads 4 -b 0.0.0.0:$PORT --timeout 120 main:app
     healthCheckPath: /
     envVars:
       - key: PYTHON_VERSION
@@ -21,6 +23,14 @@ services:
         sync: false
       - key: SPREADSHEET_ID
         sync: false
+      - key: GOOGLE_CREDS_JSON
+        sync: false
+      - key: WEBHOOK_TOKEN
+        sync: false
+      - key: ADMIN_TOKEN
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
       - key: PORT
         value: 5000
     autoDeploy: true
