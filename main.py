@@ -125,11 +125,16 @@ try:
     
     embed_model = GeminiEmbeddings(google_api_key=CONFIG['GOOGLE_API_KEY'])
 
+    # Gemini 3.5 models reject temperature/top_p/top_k (LangChain drops them for
+    # these models anyway), so none is set. The timeout and retry cap keep one
+    # slow call from stalling the WhatsApp webhook; the defaults are no timeout
+    # and 6 retries.
     llm = ChatGoogleGenerativeAI(
         model=CONFIG['GEMINI_MODEL'],
         google_api_key=CONFIG['GOOGLE_API_KEY'],
-        temperature=0.4,
-        max_tokens=500
+        max_tokens=500,
+        timeout=30,
+        max_retries=2,
     )
     logger.info("AI services initialized successfully")
 except Exception as e:
